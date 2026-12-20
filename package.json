@@ -1,0 +1,13 @@
+{
+  "name": "agri-by-tech-ai-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Agri by tech-AI Smart Agriculture Platform Frontend (zero-build ES6 SPA served by backend)",
+  "scripts": {
+    "start": "python3 -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000",
+    "dev": "python3 -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --reload",
+    "check": "node -c frontend/js/i18n.js && node -c frontend/js/api.js && node -c frontend/js/charts.js && node -c frontend/js/app.js",
+    "test": "python3 -m unittest discover -s tests -v"
+  }
+}

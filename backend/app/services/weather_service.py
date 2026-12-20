@@ -1,0 +1,499 @@
+
+import json
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+import requests
+
+from ..config import settings
+from ..database import db_session
+
+
+DEFAULT_LOCATIONS = {
+    "davangere": {
+        "name": "Davangere, Karnataka",
+        "lat": 14.4644,
+        "lon": 75.9218,
+    },
+    "bengaluru": {
+        "name": "Bengaluru, Karnataka",
+        "lat": 12.9716,
+        "lon": 77.5946,
+    },
+    "mysuru": {
+        "name": "Mysuru, Karnataka",
+        "lat": 12.2958,
+        "lon": 76.6394,
+    },
+    "hubballi": {
+        "name": "Hubballi, Karnataka",
+        "lat": 15.3647,
+        "lon": 75.1240,
+    },
+    "belagavi": {
+        "name": "Belagavi, Karnataka",
+        "lat": 15.8497,
+        "lon": 74.4977,
+    },
+    "kalaburagi": {
+        "name": "Kalaburagi, Karnataka",
+        "lat": 17.3297,
+        "lon": 76.8343,
+    },
+}
+
+
+WEATHER_CODES = {
+    0: "Clear sky",
+    1: "Mainly clear",
+    2: "Partly cloudy",
+    3: "Overcast",
+    45: "Fog",
+    48: "Depositing rime fog",
+    51: "Light drizzle",
+    53: "Moderate drizzle",
+    55: "Dense drizzle",
+    56: "Freezing drizzle",
+    57: "Heavy freezing drizzle",
+    61: "Slight rain",
+    63: "Moderate rain",
+    65: "Heavy rain",
+    66: "Freezing rain",
+    67: "Heavy freezing rain",
+    71: "Slight snowfall",
+    73: "Moderate snowfall",
+    75: "Heavy snowfall",
+    77: "Snow grains",
+    80: "Slight rain showers",
+    81: "Moderate rain showers",
+    82: "Violent rain showers",
+    85: "Slight snow showers",
+    86: "Heavy snow showers",
+    95: "Thunderstorm",
+    96: "Thunderstorm with hail",
+    99: "Heavy thunderstorm with hail",
+}
+
+
+def _weather_description(code: Any) -> str:
+    try:
+        return WEATHER_CODES.get(int(code), "Unknown conditions")
+    except (TypeError, ValueError):
+        return "Unknown conditions"
+
+
+def _build_weather_alerts(
+    current: dict[str, Any],
+    daily: dict[str, Any],
+) -> list[dict[str, str]]:
+
+    alerts = []
+
+    temp = current.get("temperature_2m")
+    humidity = current.get("relative_humidity_2m")
+    wind = current.get("wind_speed_10m")
+
+    rain_probs = daily.get("precipitation_probability_max") or []
+    rain_sums = daily.get("precipitation_sum") or []
+
+    if wind is not None and wind >= 15:
+        alerts.append({
+            "severity": "warning",
+            "title": "High Wind Advisory",
+            "message": (
+                f"Wind speed is {wind} km/h. "
+                "Avoid pesticide and foliar spraying during strong winds."
+            ),
+        })
+
+    if temp is not None and temp >= 36:
+        alerts.append({
+            "severity": "warning",
+            "title": "Heat Stress Advisory",
+            "message": (
+                f"Temperature is {temp}°C. "
+                "Monitor crops for wilting and consider irrigation "
+                "during cooler hours if needed."
+            ),
+        })
+
+    if humidity is not None and humidity >= 85:
+        alerts.append({
+            "severity": "info",
+            "title": "High Humidity Advisory",
+            "message": (
+                f"Humidity is {humidity}%. "
+                "Inspect crops for fungal disease symptoms."
+            ),
+        })
+
+    if rain_sums and rain_sums[0] is not None:
+        if rain_sums[0] >= 20:
+            alerts.append({
+                "severity": "warning",
+                "title": "Heavy Rain Expected",
+                "message": (
+                    f"Expected rainfall is {rain_sums[0]} mm. "
+                    "Check field drainage and avoid unnecessary irrigation."
+                ),
+            })
+        elif rain_sums[0] >= 5:
+            alerts.append({
+                "severity": "info",
+                "title": "Rainfall Expected",
+                "message": (
+                    f"Expected rainfall is {rain_sums[0]} mm. "
+                    "Consider postponing irrigation until rainfall is assessed."
+                ),
+            })
+
+    if (
+        rain_probs
+        and rain_probs[0] is not None
+        and rain_probs[0] >= 60
+        and not (rain_sums and rain_sums[0] is not None and rain_sums[0] >= 5)
+    ):
+        alerts.append({
+            "severity": "info",
+            "title": "Rain Probability Alert",
+            "message": (
+                f"There is a {rain_probs[0]}% chance of precipitation. "
+                "Plan spraying and harvesting accordingly."
+            ),
+        })
+
+    return alerts
+
+
+def _build_farming_advisory(
+    current: dict[str, Any],
+    daily: dict[str, Any],
+) -> list[dict[str, str]]:
+
+    advice = []
+
+    temp = current.get("temperature_2m")
+    humidity = current.get("relative_humidity_2m")
+    wind = current.get("wind_speed_10m")
+
+    rain = daily.get("precipitation_sum") or []
+    rain_probability = (
+        daily.get("precipitation_probability_max") or []
+    )
+
+    if rain and rain[0] is not None and rain[0] >= 5:
+        advice.append({
+            "title": "Irrigation Planning",
+            "message": (
+                "Rain is forecast. Check soil moisture before "
+                "irrigating to avoid water wastage."
+            ),
+        })
+    elif temp is not None and temp >= 34:
+        advice.append({
+            "title": "Water Management",
+            "message": (
+                "Warm conditions are expected. Monitor soil moisture "
+                "and irrigate according to crop requirements."
+            ),
+        })
+    else:
+        advice.append({
+            "title": "Irrigation Planning",
+            "message": (
+                "Check soil moisture and crop growth stage before "
+                "deciding irrigation requirements."
+            ),
+        })
+
+    if wind is not None and wind >= 15:
+        advice.append({
+            "title": "Spraying Precaution",
+            "message": (
+                "Avoid spraying during strong winds. "
+                "Follow the pesticide label and local agricultural guidance."
+            ),
+        })
+    else:
+        advice.append({
+            "title": "Field Operations",
+            "message": (
+                "Check local wind conditions before spraying "
+                "fertilizers or crop-protection products."
+            ),
+        })
+
+    if humidity is not None and humidity >= 85:
+        advice.append({
+            "title": "Crop Disease Monitoring",
+            "message": (
+                "Inspect crops regularly for fungal symptoms "
+                "during humid conditions."
+            ),
+        })
+
+    if (
+        rain_probability
+        and rain_probability[0] is not None
+        and rain_probability[0] >= 60
+    ):
+        advice.append({
+            "title": "Rain Preparation",
+            "message": (
+                "Rain is likely. Check drainage channels and "
+                "protect harvested produce."
+            ),
+        })
+
+    return advice
+
+
+def search_locations(query: str) -> dict[str, Any]:
+
+    q = query.strip()
+
+    if not q:
+        return {
+            "results": list(DEFAULT_LOCATIONS.values()),
+            "source": "preset",
+        }
+
+    try:
+        response = requests.get(
+            settings.OPEN_METEO_GEOCODING_URL,
+            params={
+                "name": q,
+                "count": 6,
+                "language": "en",
+                "format": "json",
+            },
+            timeout=6,
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        results = [
+            {
+                "name": ", ".join(
+                    filter(
+                        None,
+                        [
+                            item.get("name"),
+                            item.get("admin1"),
+                            item.get("country"),
+                        ],
+                    )
+                ),
+                "lat": item["latitude"],
+                "lon": item["longitude"],
+            }
+            for item in data.get("results", [])
+        ]
+
+        return {
+            "results": results,
+            "source": "open-meteo-geocoding",
+        }
+
+    except (requests.RequestException, ValueError, KeyError) as exc:
+
+        matches = [
+            value
+            for key, value in DEFAULT_LOCATIONS.items()
+            if q.lower() in key
+            or q.lower() in value["name"].lower()
+        ]
+
+        return {
+            "results": matches,
+            "source": "offline_preset",
+            "error": f"Location search unavailable: {exc}",
+        }
+
+
+def get_weather(
+    location: str = "Davangere",
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
+) -> dict[str, Any]:
+
+    loc_key = location.strip().lower() or "davangere"
+    loc_name = location.strip() or "Davangere, Karnataka"
+
+    if lat is None or lon is None:
+
+        if loc_key in DEFAULT_LOCATIONS:
+            selected = DEFAULT_LOCATIONS[loc_key]
+
+            lat = selected["lat"]
+            lon = selected["lon"]
+            loc_name = selected["name"]
+
+        else:
+            geo = search_locations(location)
+
+            if geo.get("results"):
+                first = geo["results"][0]
+
+                lat = first["lat"]
+                lon = first["lon"]
+                loc_name = first["name"]
+
+            else:
+                return {
+                    "available": False,
+                    "error": (
+                        f"Could not resolve coordinates for '{location}'."
+                    ),
+                    "cached": False,
+                }
+
+    if (
+        not isinstance(lat, (int, float))
+        or not isinstance(lon, (int, float))
+        or not -90 <= lat <= 90
+        or not -180 <= lon <= 180
+    ):
+        return {
+            "available": False,
+            "error": "Invalid location coordinates.",
+            "cached": False,
+        }
+
+    cache_key = f"{round(lat, 3)}:{round(lon, 3)}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    try:
+
+        response = requests.get(
+            settings.OPEN_METEO_FORECAST_URL,
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": (
+                    "temperature_2m,"
+                    "relative_humidity_2m,"
+                    "apparent_temperature,"
+                    "precipitation,"
+                    "wind_speed_10m,"
+                    "wind_direction_10m,"
+                    "weather_code,"
+                    "is_day"
+                ),
+                "daily": (
+                    "weather_code,"
+                    "temperature_2m_max,"
+                    "temperature_2m_min,"
+                    "precipitation_sum,"
+                    "precipitation_probability_max,"
+                    "wind_speed_10m_max,"
+                    "uv_index_max,"
+                    "sunrise,"
+                    "sunset"
+                ),
+                "forecast_days": 7,
+                "timezone": "Asia/Kolkata",
+            },
+            timeout=10,
+        )
+
+        response.raise_for_status()
+        raw = response.json()
+
+        current = raw.get("current", {})
+        daily = raw.get("daily", {})
+
+        payload = {
+            "available": True,
+            "stale": False,
+            "cached": False,
+            "source": "Open-Meteo",
+            "location_name": loc_name,
+            "latitude": lat,
+            "longitude": lon,
+            "fetched_at": now_iso,
+            "current": current,
+            "daily": daily,
+            "weather_description": _weather_description(
+                current.get("weather_code")
+            ),
+            "alerts": _build_weather_alerts(
+                current,
+                daily,
+            ),
+            "farming_advisory": _build_farming_advisory(
+                current,
+                daily,
+            ),
+        }
+
+        with db_session() as conn:
+            conn.execute(
+                """
+                INSERT INTO weather_records
+                (
+                    location_key,
+                    location_name,
+                    latitude,
+                    longitude,
+                    payload_json,
+                    fetched_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+
+                ON CONFLICT(location_key) DO UPDATE SET
+                    location_name=excluded.location_name,
+                    payload_json=excluded.payload_json,
+                    fetched_at=excluded.fetched_at
+                """,
+                (
+                    cache_key,
+                    loc_name,
+                    lat,
+                    lon,
+                    json.dumps(payload),
+                    now_iso,
+                ),
+            )
+
+        return payload
+
+    except Exception as exc:
+
+        try:
+            with db_session() as conn:
+                cached = conn.execute(
+                    """
+                    SELECT payload_json, fetched_at
+                    FROM weather_records
+                    WHERE location_key = ?
+                    """,
+                    (cache_key,),
+                ).fetchone()
+
+            if cached:
+                data = json.loads(cached["payload_json"])
+                data["stale"] = True
+                data["cached"] = True
+                data["warning"] = (
+                    "Live weather service unavailable. "
+                    f"Showing last cached data from {cached['fetched_at']}."
+                )
+                return data
+
+        except Exception:
+            pass
+
+        return {
+            "available": False,
+            "stale": False,
+            "cached": False,
+            "location_name": loc_name,
+            "latitude": lat,
+            "longitude": lon,
+            "error": (
+                "Weather service unavailable and no cached "
+                f"data exists for this location: {exc}"
+            ),
+        }

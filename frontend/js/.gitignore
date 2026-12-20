@@ -1,0 +1,32 @@
+# Python environments
+.venv/
+.venv311/
+venv/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Backup ZIP files
+*.zip
+
+# Editor settings
+.vscode/
+
+# Experimental model
+backend/app/ml/best.pt
+
+# Temporary files
+uploads/
+temp/
+*.log
