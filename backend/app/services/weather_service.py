@@ -3,11 +3,13 @@ import logging
 import json
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
-logger = logging.getLogger(__name__)
 
 import requests
+
 from ..config import settings
 from ..database import db_session
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_LOCATIONS = {
@@ -152,7 +154,11 @@ def _build_weather_alerts(
         rain_probs
         and rain_probs[0] is not None
         and rain_probs[0] >= 60
-        and not (rain_sums and rain_sums[0] is not None and rain_sums[0] >= 5)
+        and not (
+            rain_sums
+            and rain_sums[0] is not None
+            and rain_sums[0] >= 5
+        )
     ):
         alerts.append({
             "severity": "info",
@@ -178,9 +184,7 @@ def _build_farming_advisory(
     wind = current.get("wind_speed_10m")
 
     rain = daily.get("precipitation_sum") or []
-    rain_probability = (
-        daily.get("precipitation_probability_max") or []
-    )
+    rain_probability = daily.get("precipitation_probability_max") or []
 
     if rain and rain[0] is not None and rain[0] >= 5:
         advice.append({
@@ -302,8 +306,7 @@ def search_locations(query: str) -> dict[str, Any]:
         matches = [
             value
             for key, value in DEFAULT_LOCATIONS.items()
-            if q.lower() in key
-            or q.lower() in value["name"].lower()
+            if q.lower() in key or q.lower() in value["name"].lower()
         ]
 
         return {
@@ -313,6 +316,108 @@ def search_locations(query: str) -> dict[str, Any]:
         }
 
 
+def get_backup_weather(
+    lat: float,
+    lon: float,
+    loc_name: str,
+) -> Optional[dict[str, Any]]:
+    """Get fallback weather from wttr.in."""
+
+    try:
+        response = requests.get(
+            f"https://wttr.in/{lat},{lon}",
+            params={"format": "j1"},
+            headers={"User-Agent": "Agri-by-tech-AI/1.0"},
+            timeout=12,
+        )
+
+        response.raise_for_status()
+
+        raw = response.json()
+        current_raw = raw["current_condition"][0]
+        days_raw = raw.get("weather", [])
+
+        current = {
+            "temperature_2m": float(current_raw["temp_C"]),
+            "relative_humidity_2m": int(current_raw["humidity"]),
+            "apparent_temperature": float(current_raw["FeelsLikeC"]),
+            "precipitation": float(current_raw["precipMM"]),
+            "wind_speed_10m": float(current_raw["windspeedKmph"]),
+            "wind_direction_10m": int(current_raw["winddirDegree"]),
+            "weather_code": int(current_raw["weatherCode"]),
+            "is_day": 1 if current_raw.get("isDayTime") == "yes" else 0,
+        }
+
+        daily = {
+            "time": [],
+            "temperature_2m_max": [],
+            "temperature_2m_min": [],
+            "precipitation_sum": [],
+            "precipitation_probability_max": [],
+            "wind_speed_10m_max": [],
+            "uv_index_max": [],
+            "weather_code": [],
+        }
+
+        for day in days_raw[:7]:
+            hours = day.get("hourly", [])
+
+            rain_chances = [
+                int(h.get("chanceofrain", 0))
+                for h in hours
+            ]
+
+            daily["time"].append(day.get("date"))
+            daily["temperature_2m_max"].append(float(day["maxtempC"]))
+            daily["temperature_2m_min"].append(float(day["mintempC"]))
+
+            daily["precipitation_sum"].append(
+                sum(float(h.get("precipMM", 0)) for h in hours)
+            )
+
+            daily["precipitation_probability_max"].append(
+                max(rain_chances, default=0)
+            )
+
+            daily["wind_speed_10m_max"].append(
+                max(
+                    [float(h.get("windspeedKmph", 0)) for h in hours],
+                    default=0,
+                )
+            )
+
+            daily["uv_index_max"].append(
+                max(
+                    [float(h.get("uvIndex", 0)) for h in hours],
+                    default=0,
+                )
+            )
+
+            daily["weather_code"].append(
+                int(hours[0].get("weatherCode", 0)) if hours else 0
+            )
+
+        payload = {
+            "available": True,
+            "stale": False,
+            "cached": False,
+            "source": "wttr.in (backup)",
+            "location_name": loc_name,
+            "latitude": lat,
+            "longitude": lon,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "current": current,
+            "daily": daily,
+            "weather_description": current_raw["weatherDesc"][0]["value"],
+            "alerts": _build_weather_alerts(current, daily),
+            "farming_advisory": _build_farming_advisory(current, daily),
+        }
+
+        return payload
+
+    except Exception:
+        logger.exception("Backup weather provider failed")
+        return None
 
 
 def get_weather(
@@ -324,7 +429,6 @@ def get_weather(
     loc_key = location.strip().lower() or "davangere"
     loc_name = location.strip() or "Davangere, Karnataka"
 
-    # STEP 1: Resolve location
     if lat is None or lon is None:
         if loc_key in DEFAULT_LOCATIONS:
             selected = DEFAULT_LOCATIONS[loc_key]
@@ -346,7 +450,6 @@ def get_weather(
                     "cached": False,
                 }
 
-    # STEP 2: Validate coordinates
     if (
         not isinstance(lat, (int, float))
         or not isinstance(lon, (int, float))
@@ -365,7 +468,7 @@ def get_weather(
 
     cached = None
 
-    # STEP 3: Read existing cache
+    # STEP 1: Check database cache
     try:
         with db_session() as conn:
             cached = conn.execute(
@@ -377,9 +480,9 @@ def get_weather(
                 (cache_key,),
             ).fetchone()
     except Exception:
-        logger.exception("Weather cache read failed")
+        logger.exception("Weather cache lookup failed")
 
-    # STEP 4: Return cache if less than 30 minutes old
+    # STEP 2: Return fresh cache (15 minutes)
     if cached:
         try:
             cached_time = datetime.fromisoformat(
@@ -391,8 +494,7 @@ def get_weather(
 
             cached_data = json.loads(cached["payload_json"])
 
-            if now - cached_time < timedelta(minutes=30):
-                cached_data["available"] = True
+            if now - cached_time < timedelta(minutes=15):
                 cached_data["cached"] = True
                 cached_data["stale"] = False
                 cached_data["cache_message"] = (
@@ -401,9 +503,9 @@ def get_weather(
                 return cached_data
 
         except (ValueError, TypeError, KeyError):
-            logger.exception("Invalid weather cache data")
+            logger.exception("Invalid cached weather data")
 
-    # STEP 5: Request fresh weather
+    # STEP 3: Request fresh Open-Meteo data
     try:
         response = requests.get(
             settings.OPEN_METEO_FORECAST_URL,
@@ -434,10 +536,7 @@ def get_weather(
                 "forecast_days": 7,
                 "timezone": "Asia/Kolkata",
             },
-            headers={
-                "User-Agent": "Agri-by-tech-AI/1.0"
-            },
-            timeout=15,
+            timeout=10,
         )
 
         response.raise_for_status()
@@ -454,105 +553,118 @@ def get_weather(
             "location_name": loc_name,
             "latitude": lat,
             "longitude": lon,
-            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "fetched_at": now_iso,
             "current": current,
             "daily": daily,
             "weather_description": _weather_description(
                 current.get("weather_code")
             ),
             "alerts": _build_weather_alerts(current, daily),
-            "farming_advisory": _build_farming_advisory(
-                current, daily
-            ),
+            "farming_advisory": _build_farming_advisory(current, daily),
         }
 
-    except requests.RequestException:
+        # STEP 4: Save fresh data
+        try:
+            with db_session() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO weather_records
+                    (
+                        location_key,
+                        location_name,
+                        latitude,
+                        longitude,
+                        payload_json,
+                        fetched_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+
+                    ON CONFLICT(location_key) DO UPDATE SET
+                        location_name=excluded.location_name,
+                        payload_json=excluded.payload_json,
+                        fetched_at=excluded.fetched_at
+                    """,
+                    (
+                        cache_key,
+                        loc_name,
+                        lat,
+                        lon,
+                        json.dumps(payload),
+                        now_iso,
+                    ),
+                )
+        except Exception:
+            logger.exception("Could not save weather cache")
+
+        return payload
+
+    except (requests.RequestException, ValueError, KeyError):
         logger.exception("Open-Meteo request failed for %s", loc_name)
 
-        # STEP 6: Use old cache when API is unavailable
-        if cached:
-            try:
-                data = json.loads(cached["payload_json"])
-                data["available"] = True
-                data["stale"] = True
-                data["cached"] = True
-                data["warning"] = (
-                    "Live weather is temporarily unavailable. "
-                    "Showing previously saved weather information."
+    # STEP 5: Try backup weather provider
+    backup_data = get_backup_weather(lat, lon, loc_name)
+
+    if backup_data:
+        # Save backup data in cache too
+        try:
+            with db_session() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO weather_records
+                    (
+                        location_key,
+                        location_name,
+                        latitude,
+                        longitude,
+                        payload_json,
+                        fetched_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+
+                    ON CONFLICT(location_key) DO UPDATE SET
+                        location_name=excluded.location_name,
+                        payload_json=excluded.payload_json,
+                        fetched_at=excluded.fetched_at
+                    """,
+                    (
+                        cache_key,
+                        loc_name,
+                        lat,
+                        lon,
+                        json.dumps(backup_data),
+                        backup_data["fetched_at"],
+                    ),
                 )
-                return data
-            except (ValueError, TypeError, KeyError):
-                logger.exception("Unable to read old weather cache")
+        except Exception:
+            logger.exception("Could not save backup weather cache")
 
-        return {
-            "available": False,
-            "stale": False,
-            "cached": False,
-            "location_name": loc_name,
-            "latitude": lat,
-            "longitude": lon,
-            "error": (
-                "Weather service is temporarily unavailable. "
-                "Please try again later."
-            ),
-        }
+        return backup_data
 
-    except Exception:
-        logger.exception("Weather processing failed for %s", loc_name)
-
-        if cached:
-            try:
-                data = json.loads(cached["payload_json"])
-                data["available"] = True
-                data["stale"] = True
-                data["cached"] = True
-                return data
-            except (ValueError, TypeError, KeyError):
-                logger.exception("Unable to read old weather cache")
-
-        return {
-            "available": False,
-            "stale": False,
-            "cached": False,
-            "location_name": loc_name,
-            "latitude": lat,
-            "longitude": lon,
-            "error": "Weather data could not be processed.",
-        }
-
-    # STEP 7: Save fresh data without losing successful API response
-    try:
-        with db_session() as conn:
-            conn.execute(
-                """
-                INSERT INTO weather_records
-                (
-                    location_key,
-                    location_name,
-                    latitude,
-                    longitude,
-                    payload_json,
-                    fetched_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?)
-
-                ON CONFLICT(location_key) DO UPDATE SET
-                    location_name=excluded.location_name,
-                    latitude=excluded.latitude,
-                    longitude=excluded.longitude,
-                    payload_json=excluded.payload_json,
-                    fetched_at=excluded.fetched_at
-                """,
-                (
-                    cache_key,
-                    loc_name,
-                    lat,
-                    lon,
-                    json.dumps(payload),
-                    payload["fetched_at"],
-                ),
+    # STEP 6: Use old cached data if both providers fail
+    if cached:
+        try:
+            data = json.loads(cached["payload_json"])
+            data["available"] = True
+            data["stale"] = True
+            data["cached"] = True
+            data["warning"] = (
+                "Live weather is temporarily unavailable. "
+                "Showing previously saved weather data."
             )
-    except Exception:
-        logger.exception("Weather cache save failed for %s", loc_name)
+            return data
+        except (ValueError, TypeError, KeyError):
+            logger.exception("Could not read stale weather cache")
 
-    return payload
+    # STEP 7: No provider or cache available
+    return {
+        "available": False,
+        "stale": False,
+        "cached": False,
+        "location_name": loc_name,
+        "latitude": lat,
+        "longitude": lon,
+        "error": (
+            "Weather service is temporarily unavailable. "
+            "Please try again later."
+        ),
+    }
