@@ -4,11 +4,20 @@ from ultralytics import YOLO
 
 MODEL_PATH = Path(__file__).resolve().parent / "best.pt"
 
-# Load the trained pest detection model
-model = YOLO(str(MODEL_PATH))
+# Load the model only if the trained file exists.
+model = None
+
+if MODEL_PATH.exists():
+    model = YOLO(str(MODEL_PATH))
 
 
 def detect_pests(image_path: str):
+    if model is None:
+        raise RuntimeError(
+            "Pest detection model is unavailable. "
+            "The trained best.pt file has not been added."
+        )
+
     results = model.predict(
         source=image_path,
         conf=0.25,
