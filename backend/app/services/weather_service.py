@@ -3,11 +3,11 @@ import logging
 import json
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
+logger = logging.getLogger(__name__)
 
 import requests
 from ..config import settings
 from ..database import db_session
-logger = logging.getLogger(__name__)
 
 
 DEFAULT_LOCATIONS = {
@@ -314,6 +314,7 @@ def search_locations(query: str) -> dict[str, Any]:
 
 
 
+
 def get_weather(
     location: str = "Davangere",
     lat: Optional[float] = None,
@@ -323,6 +324,7 @@ def get_weather(
     loc_key = location.strip().lower() or "davangere"
     loc_name = location.strip() or "Davangere, Karnataka"
 
+    # STEP 1: Resolve location
     if lat is None or lon is None:
         if loc_key in DEFAULT_LOCATIONS:
             selected = DEFAULT_LOCATIONS[loc_key]
@@ -344,6 +346,7 @@ def get_weather(
                     "cached": False,
                 }
 
+    # STEP 2: Validate coordinates
     if (
         not isinstance(lat, (int, float))
         or not isinstance(lon, (int, float))
@@ -362,7 +365,7 @@ def get_weather(
 
     cached = None
 
-    # STEP 1: Check database cache BEFORE API request
+    # STEP 3: Read existing cache
     try:
         with db_session() as conn:
             cached = conn.execute(
@@ -374,9 +377,9 @@ def get_weather(
                 (cache_key,),
             ).fetchone()
     except Exception:
-        cached = None
+        logger.exception("Weather cache read failed")
 
-    # STEP 2: Return fresh cached data (15 minutes)
+    # STEP 4: Return cache if less than 30 minutes old
     if cached:
         try:
             cached_time = datetime.fromisoformat(
@@ -388,7 +391,8 @@ def get_weather(
 
             cached_data = json.loads(cached["payload_json"])
 
-            if now - cached_time < timedelta(minutes=15):
+            if now - cached_time < timedelta(minutes=30):
+                cached_data["available"] = True
                 cached_data["cached"] = True
                 cached_data["stale"] = False
                 cached_data["cache_message"] = (
@@ -397,9 +401,9 @@ def get_weather(
                 return cached_data
 
         except (ValueError, TypeError, KeyError):
-            pass
+            logger.exception("Invalid weather cache data")
 
-    # STEP 3: Request fresh weather data
+    # STEP 5: Request fresh weather
     try:
         response = requests.get(
             settings.OPEN_METEO_FORECAST_URL,
@@ -430,7 +434,10 @@ def get_weather(
                 "forecast_days": 7,
                 "timezone": "Asia/Kolkata",
             },
-            timeout=10,
+            headers={
+                "User-Agent": "Agri-by-tech-AI/1.0"
+            },
+            timeout=15,
         )
 
         response.raise_for_status()
@@ -447,7 +454,7 @@ def get_weather(
             "location_name": loc_name,
             "latitude": lat,
             "longitude": lon,
-            "fetched_at": now_iso,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
             "current": current,
             "daily": daily,
             "weather_description": _weather_description(
@@ -459,7 +466,62 @@ def get_weather(
             ),
         }
 
-        # STEP 4: Save fresh data in database
+    except requests.RequestException:
+        logger.exception("Open-Meteo request failed for %s", loc_name)
+
+        # STEP 6: Use old cache when API is unavailable
+        if cached:
+            try:
+                data = json.loads(cached["payload_json"])
+                data["available"] = True
+                data["stale"] = True
+                data["cached"] = True
+                data["warning"] = (
+                    "Live weather is temporarily unavailable. "
+                    "Showing previously saved weather information."
+                )
+                return data
+            except (ValueError, TypeError, KeyError):
+                logger.exception("Unable to read old weather cache")
+
+        return {
+            "available": False,
+            "stale": False,
+            "cached": False,
+            "location_name": loc_name,
+            "latitude": lat,
+            "longitude": lon,
+            "error": (
+                "Weather service is temporarily unavailable. "
+                "Please try again later."
+            ),
+        }
+
+    except Exception:
+        logger.exception("Weather processing failed for %s", loc_name)
+
+        if cached:
+            try:
+                data = json.loads(cached["payload_json"])
+                data["available"] = True
+                data["stale"] = True
+                data["cached"] = True
+                return data
+            except (ValueError, TypeError, KeyError):
+                logger.exception("Unable to read old weather cache")
+
+        return {
+            "available": False,
+            "stale": False,
+            "cached": False,
+            "location_name": loc_name,
+            "latitude": lat,
+            "longitude": lon,
+            "error": "Weather data could not be processed.",
+        }
+
+    # STEP 7: Save fresh data without losing successful API response
+    try:
         with db_session() as conn:
             conn.execute(
                 """
@@ -476,6 +538,8 @@ def get_weather(
 
                 ON CONFLICT(location_key) DO UPDATE SET
                     location_name=excluded.location_name,
+                    latitude=excluded.latitude,
+                    longitude=excluded.longitude,
                     payload_json=excluded.payload_json,
                     fetched_at=excluded.fetched_at
                 """,
@@ -485,39 +549,10 @@ def get_weather(
                     lat,
                     lon,
                     json.dumps(payload),
-                    now_iso,
+                    payload["fetched_at"],
                 ),
             )
+    except Exception:
+        logger.exception("Weather cache save failed for %s", loc_name)
 
-        return payload
-
-    except Exception as exc:
-
-     logger.exception("Weather service failed for %s", loc_name)
-
-    # STEP 5: If API fails, use old cached data
-    if cached:
-            try:
-                data = json.loads(cached["payload_json"])
-                data["stale"] = True
-                data["cached"] = True
-                data["warning"] = (
-                    "Live weather is temporarily unavailable. "
-                    "Showing previously saved weather data."
-                )
-                return data
-            except (ValueError, TypeError, KeyError):
-                pass
-
-    return {
-            "available": False,
-            "stale": False,
-            "cached": False,
-            "location_name": loc_name,
-            "latitude": lat,
-            "longitude": lon,
-            "error": (
-                "Weather service is temporarily unavailable. "
-                "Please try again later."
-            ),
-        }
+    return payload
