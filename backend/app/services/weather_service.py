@@ -1,12 +1,13 @@
 
+import logging
 import json
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
 import requests
-
 from ..config import settings
 from ..database import db_session
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_LOCATIONS = {
@@ -492,8 +493,10 @@ def get_weather(
 
     except Exception as exc:
 
-        # STEP 5: If API fails, use old cached data
-        if cached:
+     logger.exception("Weather service failed for %s", loc_name)
+
+    # STEP 5: If API fails, use old cached data
+    if cached:
             try:
                 data = json.loads(cached["payload_json"])
                 data["stale"] = True
@@ -506,7 +509,7 @@ def get_weather(
             except (ValueError, TypeError, KeyError):
                 pass
 
-        return {
+    return {
             "available": False,
             "stale": False,
             "cached": False,
